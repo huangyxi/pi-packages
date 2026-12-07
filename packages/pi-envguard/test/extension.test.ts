@@ -2,12 +2,14 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext, ExtensionEvent, ExtensionHandler } from '@earendil-works/pi-coding-agent';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import envguard from '../src/extension';
 
-type Handler = (event: never, context: never) => unknown;
+type EventName = ExtensionEvent['type'];
+type EventFor<Name extends EventName> = Extract<ExtensionEvent, { type: Name }>;
+type Handler = ExtensionHandler<ExtensionEvent, unknown>;
 
 const temporaryDirectories: string[] = [];
 const harnessCleanups: (() => Promise<void>)[] = [];
@@ -17,7 +19,7 @@ const originalChild = process.env.PI_SUBAGENT_CHILD;
 const originalBypass = process.env.PI_ENVGUARD_BYPASS;
 
 async function harness(config: Record<string, unknown> = {}): Promise<{
-	handler(name: string): Handler;
+	handler<Name extends EventName>(name: Name): (event: Partial<EventFor<Name>>, context: ExtensionContext) => unknown;
 	context: ExtensionContext;
 	notify: ReturnType<typeof vi.fn>;
 	setStatus: ReturnType<typeof vi.fn>;
@@ -30,9 +32,12 @@ async function harness(config: Record<string, unknown> = {}): Promise<{
 	const path = join(root, 'agent', 'extensions', 'envguard.json');
 	await mkdir(join(path, '..'), { recursive: true });
 	await writeFile(path, JSON.stringify({ protectedEnvironmentVariables: ['ENVGUARD_TEST_KEY'], ...config }));
-	const handlers = new Map<string, Handler>();
+	const handlers = new Map<EventName, Handler>();
 	const api = {
-		on: (name: string, handler: Handler) => handlers.set(name, handler),
+		on(name: EventName, handler: Handler) {
+			handlers.set(name, handler);
+			return () => handlers.delete(name);
+		},
 		getAllTools: () => [
 			{ name: 'bash', sourceInfo: { source: 'builtin' } },
 			{ name: 'read', sourceInfo: { source: 'builtin' } },
@@ -52,13 +57,13 @@ async function harness(config: Record<string, unknown> = {}): Promise<{
 	} as unknown as ExtensionContext;
 	envguard(api);
 	harnessCleanups.push(async () => {
-		await handlers.get('session_shutdown')?.({} as never, context as never);
+		await handlers.get('session_shutdown')?.({ type: 'session_shutdown', reason: 'quit' }, context);
 	});
 	return {
 		handler(name) {
 			const handler = handlers.get(name);
 			if (!handler) throw new Error(`missing ${name} handler`);
-			return handler;
+			return (event, context) => handler({ ...event, type: name } as ExtensionEvent, context);
 		},
 		context,
 		notify,
@@ -86,9 +91,9 @@ describe('envguard extension', () => {
 	it('injects Bash filtering, redacts text, and cleans only its segment', async () => {
 		process.env.ENVGUARD_TEST_KEY = 'abcdefgh1234';
 		const test = await harness();
-		await test.handler('input')({ text: 'run', source: 'interactive' } as never, test.context as never);
+		await test.handler('input')({ text: 'run', source: 'interactive' }, test.context);
 		const input = { command: 'printf output' };
-		await test.handler('tool_call')({ toolCallId: 'one', toolName: 'bash', input } as never, test.context as never);
+		await test.handler('tool_call')({ toolCallId: 'one', toolName: 'bash', input }, test.context);
 		expect(input.command).toBe("unset -v -- 'ENVGUARD_TEST_KEY' 2>/dev/null || true; printf output");
 		input.command = `prefix; ${input.command}; suffix`;
 		const result = await test.handler('tool_result')(
@@ -98,18 +103,18 @@ describe('envguard extension', () => {
 				input,
 				content: [
 					{ type: 'text', text: 'value=abcdefgh1234' },
-					{ type: 'image', data: 'abcdefgh1234' },
+					{ type: 'image', data: 'abcdefgh1234', mimeType: 'image/png' },
 				],
 				details: { raw: 'abcdefgh1234' },
 				isError: false,
-			} as never,
-			test.context as never,
+			},
+			test.context,
 		);
 		expect(input.command).toBe('prefix; printf output; suffix');
 		expect(result).toEqual({
 			content: [
 				{ type: 'text', text: 'value=abcd****' },
-				{ type: 'image', data: 'abcdefgh1234' },
+				{ type: 'image', data: 'abcdefgh1234', mimeType: 'image/png' },
 			],
 		});
 	});
@@ -117,12 +122,9 @@ describe('envguard extension', () => {
 	it('unions call-time and result-time environment values', async () => {
 		process.env.ENVGUARD_TEST_KEY = 'old-secret-value';
 		const test = await harness();
-		await test.handler('input')({ text: 'run', source: 'interactive' } as never, test.context as never);
+		await test.handler('input')({ text: 'run', source: 'interactive' }, test.context);
 		const input = { command: 'run' };
-		await test.handler('tool_call')(
-			{ toolCallId: 'union', toolName: 'bash', input } as never,
-			test.context as never,
-		);
+		await test.handler('tool_call')({ toolCallId: 'union', toolName: 'bash', input }, test.context);
 		process.env.ENVGUARD_TEST_KEY = 'new-secret-value';
 		const result = await test.handler('tool_result')(
 			{
@@ -130,8 +132,8 @@ describe('envguard extension', () => {
 				toolName: 'bash',
 				input,
 				content: [{ type: 'text', text: 'old-secret-value new-secret-value' }],
-			} as never,
-			test.context as never,
+			},
+			test.context,
 		);
 		expect(result).toEqual({ content: [{ type: 'text', text: 'old-**** new-****' }] });
 	});
@@ -139,19 +141,16 @@ describe('envguard extension', () => {
 	it('freezes redaction policy at tool call across later steering', async () => {
 		process.env.ENVGUARD_TEST_KEY = 'abcdefgh1234';
 		const test = await harness();
-		await test.handler('input')({ text: 'run', source: 'interactive' } as never, test.context as never);
+		await test.handler('input')({ text: 'run', source: 'interactive' }, test.context);
 		const input = { command: 'run' };
-		await test.handler('tool_call')(
-			{ toolCallId: 'snapshot', toolName: 'bash', input } as never,
-			test.context as never,
-		);
+		await test.handler('tool_call')({ toolCallId: 'snapshot', toolName: 'bash', input }, test.context);
 		await test.handler('input')(
 			{
 				text: '<pi-envguard:skip-redaction!>',
 				source: 'rpc',
 				streamingBehavior: 'steer',
-			} as never,
-			test.context as never,
+			},
+			test.context,
 		);
 		const result = await test.handler('tool_result')(
 			{
@@ -159,8 +158,8 @@ describe('envguard extension', () => {
 				toolName: 'bash',
 				input,
 				content: [{ type: 'text', text: 'abcdefgh1234' }],
-			} as never,
-			test.context as never,
+			},
+			test.context,
 		);
 		expect(result).toEqual({ content: [{ type: 'text', text: 'abcd****' }] });
 		expect(test.setStatus).toHaveBeenCalledWith('envguard', 'envguard: skip redaction');
@@ -170,15 +169,12 @@ describe('envguard extension', () => {
 		process.env.ENVGUARD_TEST_KEY = 'abcdefgh1234';
 		const test = await harness();
 		const transformed = await test.handler('input')(
-			{ text: '<pi-envguard:skip-all!>\nrun', source: 'interactive' } as never,
-			test.context as never,
+			{ text: '<pi-envguard:skip-all!>\nrun', source: 'interactive' },
+			test.context,
 		);
 		expect(transformed).toMatchObject({ action: 'transform', text: 'run' });
 		const input = { command: 'run' };
-		await test.handler('tool_call')(
-			{ toolCallId: 'bypass', toolName: 'bash', input } as never,
-			test.context as never,
-		);
+		await test.handler('tool_call')({ toolCallId: 'bypass', toolName: 'bash', input }, test.context);
 		expect(input.command).toBe('run');
 		const result = await test.handler('tool_result')(
 			{
@@ -186,8 +182,8 @@ describe('envguard extension', () => {
 				toolName: 'bash',
 				input,
 				content: [{ type: 'text', text: 'abcdefgh1234' }],
-			} as never,
-			test.context as never,
+			},
+			test.context,
 		);
 		expect(result).toBeUndefined();
 	});
@@ -196,23 +192,20 @@ describe('envguard extension', () => {
 		process.env.ENVGUARD_TEST_KEY = 'abcdefgh1234';
 		const test = await harness();
 		const result = await test.handler('input')(
-			{ text: '<pi-envguard:skip-all!>', source: 'interactive' } as never,
-			test.context as never,
+			{ text: '<pi-envguard:skip-all!>', source: 'interactive' },
+			test.context,
 		);
 		expect(result).toEqual({ action: 'handled' });
 		expect(process.env.PI_ENVGUARD_BYPASS).toBeUndefined();
 		const input = { command: 'run' };
-		await test.handler('tool_call')(
-			{ toolCallId: 'tag-only', toolName: 'bash', input } as never,
-			test.context as never,
-		);
+		await test.handler('tool_call')({ toolCallId: 'tag-only', toolName: 'bash', input }, test.context);
 		expect(input.command).toContain("unset -v -- 'ENVGUARD_TEST_KEY'");
 	});
 
 	it('withholds enabled results when the call snapshot is unavailable', async () => {
 		process.env.ENVGUARD_TEST_KEY = 'abcdefgh1234';
 		const test = await harness();
-		await test.handler('input')({ text: 'run', source: 'interactive' } as never, test.context as never);
+		await test.handler('input')({ text: 'run', source: 'interactive' }, test.context);
 		Reflect.deleteProperty(process.env, 'ENVGUARD_TEST_KEY');
 		const result = await test.handler('tool_result')(
 			{
@@ -221,15 +214,15 @@ describe('envguard extension', () => {
 				input: { command: 'run' },
 				content: [
 					{ type: 'text', text: 'abcdefgh1234' },
-					{ type: 'image', data: 'abcdefgh1234' },
+					{ type: 'image', data: 'abcdefgh1234', mimeType: 'image/png' },
 				],
-			} as never,
-			test.context as never,
+			},
+			test.context,
 		);
 		expect(result).toEqual({
 			content: [
 				{ type: 'text', text: '[pi-envguard: output withheld because redaction failed]' },
-				{ type: 'image', data: 'abcdefgh1234' },
+				{ type: 'image', data: 'abcdefgh1234', mimeType: 'image/png' },
 			],
 		});
 	});
@@ -237,10 +230,10 @@ describe('envguard extension', () => {
 	it('blocks malformed named Bash input only when filtering is required', async () => {
 		process.env.ENVGUARD_TEST_KEY = 'abcdefgh1234';
 		const test = await harness();
-		await test.handler('input')({ text: 'run', source: 'interactive' } as never, test.context as never);
+		await test.handler('input')({ text: 'run', source: 'interactive' }, test.context);
 		const result = await test.handler('tool_call')(
-			{ toolCallId: 'bad', toolName: 'bash', input: {} } as never,
-			test.context as never,
+			{ toolCallId: 'bad', toolName: 'bash', input: {} },
+			test.context,
 		);
 		expect(result).toMatchObject({ block: true });
 		expect(test.notify).toHaveBeenCalled();
@@ -248,15 +241,9 @@ describe('envguard extension', () => {
 
 	it('blocks invalid configuration and aborts active steering', async () => {
 		const test = await harness({ unknownSetting: true });
-		const idle = await test.handler('input')(
-			{ text: 'run', source: 'interactive' } as never,
-			test.context as never,
-		);
+		const idle = await test.handler('input')({ text: 'run', source: 'interactive' }, test.context);
 		expect(idle).toEqual({ action: 'handled' });
-		await test.handler('input')(
-			{ text: 'steer', source: 'rpc', streamingBehavior: 'steer' } as never,
-			test.context as never,
-		);
+		await test.handler('input')({ text: 'steer', source: 'rpc', streamingBehavior: 'steer' }, test.context);
 		expect(test.abort).toHaveBeenCalledOnce();
 		expect(test.notify.mock.calls[0]?.[0]).toContain('unknown unknownSetting');
 	});
@@ -266,22 +253,16 @@ describe('envguard extension', () => {
 		process.env.PI_SUBAGENT_CHILD = '1';
 		process.env.PI_ENVGUARD_BYPASS = 'all';
 		const test = await harness();
-		await test.handler('session_start')({ reason: 'startup' } as never, test.context as never);
-		await test.handler('input')({ text: 'initial task', source: 'rpc' } as never, test.context as never);
+		await test.handler('session_start')({ reason: 'startup' }, test.context);
+		await test.handler('input')({ text: 'initial task', source: 'rpc' }, test.context);
 		const initial = { command: 'initial' };
-		await test.handler('tool_call')(
-			{ toolCallId: 'initial', toolName: 'bash', input: initial } as never,
-			test.context as never,
-		);
+		await test.handler('tool_call')({ toolCallId: 'initial', toolName: 'bash', input: initial }, test.context);
 		expect(initial.command).toBe('initial');
 
-		await test.handler('input')({ text: 'next task', source: 'rpc' } as never, test.context as never);
+		await test.handler('input')({ text: 'next task', source: 'rpc' }, test.context);
 		expect(process.env.PI_ENVGUARD_BYPASS).toBeUndefined();
 		const next = { command: 'next' };
-		await test.handler('tool_call')(
-			{ toolCallId: 'next', toolName: 'bash', input: next } as never,
-			test.context as never,
-		);
+		await test.handler('tool_call')({ toolCallId: 'next', toolName: 'bash', input: next }, test.context);
 		expect(next.command).toContain("unset -v -- 'ENVGUARD_TEST_KEY'");
 	});
 
@@ -290,8 +271,8 @@ describe('envguard extension', () => {
 		process.env.PI_SUBAGENT_CHILD = '1';
 		process.env.PI_ENVGUARD_BYPASS = 'all';
 		const test = await harness({ unknownSetting: true });
-		await test.handler('session_start')({ reason: 'startup' } as never, test.context as never);
-		await test.handler('input')({ text: 'blocked initial', source: 'rpc' } as never, test.context as never);
+		await test.handler('session_start')({ reason: 'startup' }, test.context);
+		await test.handler('input')({ text: 'blocked initial', source: 'rpc' }, test.context);
 		await writeFile(
 			test.configurationPath,
 			JSON.stringify({ protectedEnvironmentVariables: ['ENVGUARD_TEST_KEY'] }),
@@ -301,15 +282,12 @@ describe('envguard extension', () => {
 				text: '<pi-envguard:skip-all!>',
 				source: 'rpc',
 				streamingBehavior: 'steer',
-			} as never,
-			test.context as never,
+			},
+			test.context,
 		);
-		await test.handler('input')({ text: 'ordinary task', source: 'rpc' } as never, test.context as never);
+		await test.handler('input')({ text: 'ordinary task', source: 'rpc' }, test.context);
 		const input = { command: 'run' };
-		await test.handler('tool_call')(
-			{ toolCallId: 'repaired-child', toolName: 'bash', input } as never,
-			test.context as never,
-		);
+		await test.handler('tool_call')({ toolCallId: 'repaired-child', toolName: 'bash', input }, test.context);
 		expect(input.command).toContain("unset -v -- 'ENVGUARD_TEST_KEY'");
 	});
 
@@ -319,36 +297,27 @@ describe('envguard extension', () => {
 		process.env.PI_ENVGUARD_BYPASS = 'all';
 		const test = await harness();
 		expect(process.env.PI_ENVGUARD_BYPASS).toBeUndefined();
-		await test.handler('input')({ text: 'run', source: 'interactive' } as never, test.context as never);
+		await test.handler('input')({ text: 'run', source: 'interactive' }, test.context);
 		const input = { command: 'run' };
-		await test.handler('tool_call')(
-			{ toolCallId: 'root', toolName: 'bash', input } as never,
-			test.context as never,
-		);
+		await test.handler('tool_call')({ toolCallId: 'root', toolName: 'bash', input }, test.context);
 		expect(input.command).toContain("unset -v -- 'ENVGUARD_TEST_KEY'");
 	});
 
 	it('keeps parallel call cleanup isolated', async () => {
 		process.env.ENVGUARD_TEST_KEY = 'abcdefgh1234';
 		const test = await harness();
-		await test.handler('input')({ text: 'run', source: 'interactive' } as never, test.context as never);
+		await test.handler('input')({ text: 'run', source: 'interactive' }, test.context);
 		const first = { command: 'first' };
 		const second = { command: 'second' };
-		await test.handler('tool_call')(
-			{ toolCallId: 'first', toolName: 'bash', input: first } as never,
-			test.context as never,
-		);
-		await test.handler('tool_call')(
-			{ toolCallId: 'second', toolName: 'bash', input: second } as never,
-			test.context as never,
-		);
+		await test.handler('tool_call')({ toolCallId: 'first', toolName: 'bash', input: first }, test.context);
+		await test.handler('tool_call')({ toolCallId: 'second', toolName: 'bash', input: second }, test.context);
 		await test.handler('tool_result')(
-			{ toolCallId: 'second', toolName: 'bash', input: second, content: [] } as never,
-			test.context as never,
+			{ toolCallId: 'second', toolName: 'bash', input: second, content: [] },
+			test.context,
 		);
 		expect(second.command).toBe('second');
 		expect(first.command).toContain("unset -v -- 'ENVGUARD_TEST_KEY'");
-		await test.handler('turn_end')({} as never, test.context as never);
+		await test.handler('turn_end')({}, test.context);
 		expect(first.command).toBe('first');
 	});
 });

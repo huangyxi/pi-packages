@@ -8,11 +8,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import piOpenspec from '../src/extension';
 import { installOpenspecAssets, registerOpsxInitCommand } from '../src/opsx-init';
 
-interface RegisteredCommand {
-	name: string;
-	description?: string;
-	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
-}
+type CommandOptions = Parameters<ExtensionAPI['registerCommand']>[1];
+type RegisteredCommand = CommandOptions & { name: Parameters<ExtensionAPI['registerCommand']>[0] };
 
 const paths: string[] = [];
 
@@ -67,7 +64,7 @@ describe('opsx-init command', () => {
 	function fakeExtensionApi(): { pi: ExtensionAPI; registered: RegisteredCommand[] } {
 		const registered: RegisteredCommand[] = [];
 		const pi = {
-			registerCommand: (name: string, options: Omit<RegisteredCommand, 'name'>) => {
+			registerCommand: (...[name, options]: Parameters<ExtensionAPI['registerCommand']>) => {
 				registered.push({ name, ...options });
 			},
 		} as unknown as ExtensionAPI;

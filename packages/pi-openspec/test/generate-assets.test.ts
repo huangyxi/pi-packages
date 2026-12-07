@@ -2,6 +2,7 @@ import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { afterAll, describe, expect, it } from 'vitest';
 
@@ -55,11 +56,17 @@ describe.skipIf(openspecEntry === undefined)('OpenSpec asset generation', () => 
 		}
 	});
 
-	it('generates one /opsx-* prompt per skill with a quoted description', async () => {
+	it('generates a prompt with a quoted description for every upstream command', async () => {
 		const outDir = await generate();
-		const skillDirs = await readdir(join(outDir, 'skills'));
+		if (openspecEntry === undefined) throw new Error('OpenSpec is not installed');
+		const commandModule = join(dirname(openspecEntry), 'core', 'shared', 'skill-generation.js');
+		const upstream = (await import(pathToFileURL(commandModule).href)) as {
+			getCommandContents(): { id: string }[];
+		};
+		const expectedNames = upstream.getCommandContents().map(({ id }) => `opsx-${id}.md`);
 		const promptNames = (await readdir(join(outDir, 'prompts'))).filter((name) => name.endsWith('.md'));
-		expect(promptNames).toHaveLength(skillDirs.length);
+		expect(expectedNames.length).toBeGreaterThan(0);
+		expect(promptNames.toSorted()).toEqual(expectedNames.toSorted());
 		expect(promptNames.every((name) => /^opsx-[a-z0-9-]+\.md$/.test(name))).toBe(true);
 
 		for (const name of promptNames) {

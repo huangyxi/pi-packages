@@ -36,8 +36,11 @@ if (typeof extension.default !== 'function') {
 if (skillDirs.length === 0) {
 	failures.push('no skills generated');
 }
-if (skillDirs.length !== prompts.length) {
-	failures.push(`skill count (${String(skillDirs.length)}) does not match prompt count (${String(prompts.length)})`);
+if (prompts.length === 0) {
+	failures.push('no prompts generated');
+}
+if (prompts.includes('opsx-init.md')) {
+	failures.push('opsx-init.md conflicts with the /opsx-init extension command');
 }
 for (const { file, text } of prompts.map((file, index) => ({ file, text: promptTexts[index] }))) {
 	if (!/^opsx-[a-z0-9-]+\.md$/.test(file)) {

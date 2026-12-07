@@ -9,6 +9,8 @@ export function registerAttachmentExtension(pi: ExtensionAPI): void {
 	const registry = createResolverRegistry();
 
 	pi.on('before_agent_start', async (event, context) => {
+		if (event.messageType !== 'user') return;
+
 		const result = await processAttachmentInput(
 			event.prompt,
 			context.cwd,

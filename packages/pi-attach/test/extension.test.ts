@@ -15,7 +15,7 @@ interface TestContext {
 }
 
 type BeforeAgentStartHandler = (
-	event: { prompt: string },
+	event: { messageType: 'user'; prompt: string } | { messageType: 'custom'; message: { content: string } },
 	context: TestContext,
 ) => Promise<
 	| {
@@ -58,17 +58,18 @@ describe('attach extension', () => {
 		attach(pi);
 		const beforeAgentStart = handlers.get('before_agent_start') as BeforeAgentStartHandler;
 
-		const result = await beforeAgentStart(
-			{ prompt: '@source.txt summarize' },
-			{
-				cwd,
-				hasUI: false,
-				isProjectTrusted: () => true,
-				ui: { notify: () => undefined },
-			},
-		);
+		const context: TestContext = {
+			cwd,
+			hasUI: false,
+			isProjectTrusted: () => true,
+			ui: { notify: () => undefined },
+		};
+		const result = await beforeAgentStart({ messageType: 'user', prompt: '@source.txt summarize' }, context);
 
 		expect(result?.message.details).toMatchObject([{ path: join(cwd, 'source.txt') }]);
 		expect(result?.message.content).toContain('attachment content');
+		await expect(
+			beforeAgentStart({ messageType: 'custom', message: { content: '@source.txt summarize' } }, context),
+		).resolves.toBeUndefined();
 	});
 });

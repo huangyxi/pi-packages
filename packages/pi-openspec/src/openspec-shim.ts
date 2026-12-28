@@ -97,4 +97,3 @@ if (bin === undefined) {
 	process.exit(127);
 }
 await import(pathToFileURL(bin).href);
-process.exit(process.exitCode ?? 0);

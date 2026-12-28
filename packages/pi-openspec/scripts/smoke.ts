@@ -2,10 +2,11 @@
  * Smoke-tests the built package before it ships: the extension must
  * default-export a function, and the generated skills and /opsx-* prompt
  * templates must be present in `dist/` with well-formed frontmatter and no
- * stale namespaced command references.
+ * stale namespaced command references. The CLI shim must report command failures.
  *
  * Run after `build` (not part of `check`): node scripts/smoke.ts
  */
+import { spawnSync } from 'node:child_process';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -63,6 +64,17 @@ for (const { dir, text } of skillDirs.map((dir, index) => ({ dir, text: skills[i
 	if (text?.includes('/opsx:')) {
 		failures.push(`${dir}/SKILL.md still references a namespaced /opsx: command`);
 	}
+}
+
+const validation = spawnSync(process.execPath, [join(dist, 'openspecShim.js'), 'validate', 'no-such-change'], {
+	cwd: join(dist, '..'),
+	encoding: 'utf8',
+	env: { ...process.env, OPENSPEC_TELEMETRY: '0' },
+});
+if (validation.error) {
+	failures.push(`could not run the CLI shim: ${validation.error.message}`);
+} else if (validation.status !== 1 || !validation.stderr.includes("Unknown item 'no-such-change'")) {
+	failures.push(`CLI shim did not report the missing item (exit ${String(validation.status)}): ${validation.stderr}`);
 }
 
 for (const failure of failures) {

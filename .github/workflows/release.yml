@@ -79,4 +79,4 @@ jobs:
         run: pnpm run smoke
       - name: Publish package
         if: steps.version.outputs.publish == 'true'
-        run: npm publish --provenance --access public
+        run: npm publish --provenance --access public --tag latest
